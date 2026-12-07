@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# =============================================================================
+# gather -- network datapath toolkit entrypoint
+#
+# Exports node-level evidence for telemetry gaps (DPDK/VF/OVN stats, L4/SCTP,
+# CPU isolation, perf/ftrace/retis) into OUTPUT_DIR for later Prometheus joins.
+#
+# Observation window (default 10 minutes):
+#   gather --duration-minutes 10
+#   GATHER_DURATION_MINUTES=15 gather
+# =============================================================================
+set -uo pipefail
+
+export TOOLKIT_HOME="${TOOLKIT_HOME:-/usr/local/lib/network-datapath-toolkit}"
+export OUTPUT_DIR="${OUTPUT_DIR:-/export}"
+export HOST_ROOT="${HOST_ROOT:-/host}"
+export NODE_NAME="${NODE_NAME:-$(hostname -f 2>/dev/null || hostname)}"
+export RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+
+# shellcheck source=/dev/null
+source "${TOOLKIT_HOME}/lib/common.sh"
+# shellcheck source=/dev/null
+source "${TOOLKIT_HOME}/lib/duration.sh"
+
+# CLI + env: duration window (default 10m)
+GATHER_DURATION_MINUTES="${GATHER_DURATION_MINUTES:-10}"
+parse_duration_args "$@" || exit $?
+if ((${#DURATION_PARSE_REMAINING[@]})); then
+  set -- "${DURATION_PARSE_REMAINING[@]}"
+else
+  set --
+fi
+apply_duration_budget || exit $?
+
+export GATHER_START_UTC
+GATHER_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+GATHER_START_EPOCH="$(date -u +%s)"
+export GATHER_WINDOW_END_EPOCH=$(( GATHER_START_EPOCH + GATHER_DURATION_SEC ))
+GATHER_END_UTC_PLANNED="$(date -u -d "@${GATHER_WINDOW_END_EPOCH}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+  || date -u -r "${GATHER_WINDOW_END_EPOCH}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+  || python3 -c "import datetime; print(datetime.datetime.utcfromtimestamp(${GATHER_WINDOW_END_EPOCH}).strftime('%Y-%m-%dT%H:%M:%SZ'))")"
+export GATHER_END_UTC_PLANNED
+
+ensure_layout
+mkdir -p "${OUTPUT_DIR}/meta"
+
+cat >"${OUTPUT_DIR}/meta/run-header.json" <<EOF
+{
+  "schema": "network-datapath-toolkit.run.v1",
+  "run_id": "${RUN_ID}",
+  "node": "${NODE_NAME}",
+  "gather_start_utc": "${GATHER_START_UTC}",
+  "gather_duration_minutes": ${GATHER_DURATION_MINUTES},
+  "gather_duration_sec": ${GATHER_DURATION_SEC},
+  "gather_window_end_utc_planned": "${GATHER_END_UTC_PLANNED}",
+  "image_tools": {
+    "perf": "$(command -v perf || true)",
+    "trace_cmd": "$(command -v trace-cmd || true)",
+    "retis": "$(command -v retis || true)",
+    "bpftool": "$(command -v bpftool || true)",
+    "ethtool": "$(command -v ethtool || true)",
+    "sos": "$(command -v sos || command -v sosreport || true)"
+  },
+  "env": {
+    "PERF_DURATION_SEC": "${PERF_DURATION_SEC}",
+    "FTRACE_DURATION_SEC": "${FTRACE_DURATION_SEC}",
+    "RETIS_DURATION_SEC": "${RETIS_DURATION_SEC}",
+    "NIC_RATE_GAP_SEC": "${NIC_RATE_GAP_SEC}",
+    "RETIS_EXPORT_PCAP": "${RETIS_EXPORT_PCAP}",
+    "SKIP_SOS": "${SKIP_SOS:-0}",
+    "SKIP_PERF": "${SKIP_PERF:-0}",
+    "SKIP_FTRACE": "${SKIP_FTRACE:-0}",
+    "SKIP_RETIS": "${SKIP_RETIS:-0}"
+  }
+}
+EOF
+
+log "starting gather run_id=${RUN_ID} duration=${GATHER_DURATION_MINUTES}m (${GATHER_DURATION_SEC}s) window=${GATHER_START_UTC}..${GATHER_END_UTC_PLANNED}"
+log "budgets: perf=${PERF_DURATION_SEC}s ftrace=${FTRACE_DURATION_SEC}s retis=${RETIS_DURATION_SEC}s nic_gap=${NIC_RATE_GAP_SEC}s pcap=${RETIS_EXPORT_PCAP}"
+
+MODULES=(
+  10-inventory.sh
+  20-nic-ethtool.sh
+  30-ovs-ovn.sh
+  40-cpu-isolation.sh
+  50-l4-netstat.sh
+)
+
+[[ "${SKIP_PERF:-0}"   == "1" ]] || MODULES+=(60-perf-sample.sh)
+[[ "${SKIP_FTRACE:-0}" == "1" ]] || MODULES+=(70-ftrace-sample.sh)
+[[ "${SKIP_RETIS:-0}"  == "1" ]] || MODULES+=(80-retis-sample.sh)
+[[ "${SKIP_SOS:-0}"    == "1" ]] || MODULES+=(90-sos-snippet.sh)
+
+rc=0
+for m in "${MODULES[@]}"; do
+  script="${TOOLKIT_HOME}/scripts/${m}"
+  if [[ ! -x "$script" && -f "$script" ]]; then chmod +x "$script" || true; fi
+  if [[ ! -f "$script" ]]; then
+    warn "missing module ${m}"
+    continue
+  fi
+  log "module begin: ${m}"
+  if ! bash "$script"; then
+    warn "module failed: ${m}"
+    rc=1
+  fi
+  log "module end: ${m}"
+done
+
+# Hold until the configured observation window ends, then take end-of-window snapshots
+# so NIC/L4 deltas cover the full --duration-minutes interval.
+wait_remaining_window
+log "module begin: 95-window-end-snapshots.sh"
+if ! bash "${TOOLKIT_HOME}/scripts/95-window-end-snapshots.sh"; then
+  warn "module failed: 95-window-end-snapshots.sh"
+  rc=1
+fi
+log "module end: 95-window-end-snapshots.sh"
+
+log "module begin: 99-correlate.sh"
+if ! bash "${TOOLKIT_HOME}/scripts/99-correlate.sh"; then
+  warn "module failed: 99-correlate.sh"
+  rc=1
+fi
+log "module end: 99-correlate.sh"
+
+END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf '%s\n' "${END_UTC}" >"$(node_dir)/meta/gather-end-utc.txt"
+printf '%s\n' "${GATHER_DURATION_MINUTES}" >"$(node_dir)/meta/gather-duration-minutes.txt"
+printf 'done run_id=%s end=%s duration_min=%s rc=%s\n' \
+  "${RUN_ID}" "${END_UTC}" "${GATHER_DURATION_MINUTES}" "${rc}" \
+  | tee "${OUTPUT_DIR}/DONE-${NODE_NAME}" >/dev/null
+log "gather complete rc=${rc} duration_min=${GATHER_DURATION_MINUTES}"
+
+if [[ "${KEEP_ALIVE:-0}" == "1" ]]; then
+  log "KEEP_ALIVE=1; sleeping infinity after gather"
+  sleep infinity
+fi
+
+exit "${rc}"

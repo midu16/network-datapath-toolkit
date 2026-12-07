@@ -1,0 +1,57 @@
+# Local build / export / backfill outputs
+/out/
+/tmp/
+*.om
+*.meta.json
+
+# Container / image archives
+*.tar
+*.tar.gz
+*.tar.zst
+*.tar.zstd
+*.oci
+*.docker
+
+# Gather / tracing artifacts (never commit node dumps)
+*.pcap
+*.pcapng
+retis-events.json
+retis-collect.log
+trace.dat
+perf.data
+perf.data.old
+sos_reports/
+sosreport-*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+
+# Editor / OS
+*.swp
+*.swo
+*~
+.DS_Store
+.idea/
+.vscode/
+*.code-workspace
+
+# Secrets / local kube / auth (if dropped in-tree)
+kubeconfig*
+*.kubeconfig
+auth.json
+.docker/
+.containers/
+
+# Test / coverage noise
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
