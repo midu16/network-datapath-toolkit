@@ -22,7 +22,7 @@ Privileged OpenShift gather image that exports **node-level datapath evidence** 
 - Adds: `ethtool`, `jq`, `perf`, `trace-cmd`, `bpftool` (base), **retis** (copied from `quay.io/retis/retis`)
 
 ```bash
-cd /home/midu/network-datapath-toolkit
+cd network-datapath-toolkit
 podman build -t quay.io/midu/network-datapath-toolkit:latest .
 podman push quay.io/midu/network-datapath-toolkit:latest   # if registry reachable
 ```
@@ -63,16 +63,44 @@ Compact export (default) skips `*.pcap` and `retis-events.json`:
 ./scripts/run-cluster-gather.sh export --export-full   # include heavy retis blobs
 ```
 
+## Target cluster / kubeconfig
+
+Every cluster target (`deploy`, `gather`, `export`, `undeploy`, `doctor`) resolves
+its kubeconfig in this order:
+
+1. **Explicit** `KUBECONFIG` — `make deploy KUBECONFIG=/path/to/kubeconfig` or
+   `KUBECONFIG=/path/to/kubeconfig make deploy`. A colon-separated list is passed
+   through to the client untouched. An explicit path that does not exist is a
+   hard error, never a silent fallback.
+2. **Auto-detect**, first readable file wins:
+   `$HOME/.kube/config` → `<repo>/workdir/auth/kubeconfig` →
+   `<repo>/../workdir/auth/kubeconfig` → `$HOME/kubeconfig`
+
+The client binary is `oc` when available, otherwise `kubectl` (force one with
+`OC_BIN=kubectl`). Optional traffic-window / Prometheus snapshot context is read
+from `DEMO_RUN_DIR` (default `$HOME/demo-run`).
+
+```bash
+make doctor                                # resolve + connectivity check
+make doctor KUBECONFIG=/path/to/kubeconfig # explicit target cluster
+make deploy KUBECONFIG=/path/to/kubeconfig
+```
+
+`doctor` prints the resolved kubeconfig, client, namespace, image, node count and
+the API server URL, and exits non-zero if the cluster is unreachable.
+
 ## Cluster gather + export
 
 ```bash
-export KUBECONFIG=/home/midu/kubeconfig
-make all DURATION_MINUTES=10 IMAGE=quay.io/midu/network-datapath-toolkit:latest OUT=/home/midu/network-datapath-toolkit/out/cluster-export
+# optional; auto-detected when unset
+export KUBECONFIG=/path/to/kubeconfig
+make all DURATION_MINUTES=10 IMAGE=quay.io/midu/network-datapath-toolkit:latest OUT=./out/cluster-export
 ```
 
 Or step by step:
 
 ```bash
+make doctor
 make build
 make deploy DURATION_MINUTES=10
 make gather DURATION_MINUTES=10
@@ -87,7 +115,7 @@ Each node writes `meta/correlation-manifest.json` with:
 
 - `gather_start_utc` / `gather_end_utc`
 - `gather_duration_minutes` / `gather_duration_sec`
-- optional `traffic_window_utc` (from `/home/midu/demo-run/traffic-*.txt` via ConfigMap)
+- optional `traffic_window_utc` (from `$DEMO_RUN_DIR/traffic-*.txt`, default `$HOME/demo-run`, via ConfigMap)
 - optional `prometheus_snapshot_dir`
 - `gap_coverage` pointing at concrete files
 - PromQL join hints

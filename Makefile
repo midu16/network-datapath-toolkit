@@ -1,5 +1,10 @@
 IMAGE ?= quay.io/midu/network-datapath-toolkit:latest
-KUBECONFIG ?= /home/midu/kubeconfig
+# Kubeconfig for the cluster targets (deploy/gather/export/undeploy/doctor).
+# Override per run:   make deploy KUBECONFIG=/path/to/kubeconfig
+# or via environment: KUBECONFIG=/path/to/kubeconfig make deploy
+# Leave it empty to let run-cluster-gather.sh auto-detect the kubeconfig
+# ($HOME/.kube/config, <repo>/workdir/auth/kubeconfig, ...).
+KUBECONFIG ?=
 OUT ?= $(abspath ./out/cluster-export)
 NAMESPACE ?= network-datapath-toolkit
 # Observation window for gather/export correlation (minutes)
@@ -13,7 +18,7 @@ TSDB_DIR ?=
 PROM_PORT ?= 9092
 PROM_IMAGE ?= registry.redhat.io/openshift4/ose-prometheus:latest
 
-.PHONY: build push deploy gather export undeploy all help convert-om backfill-prom
+.PHONY: build push deploy gather export undeploy doctor all help convert-om backfill-prom
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk 'BEGIN {FS=":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -25,16 +30,19 @@ push: ## Push image to registry
 	podman push $(IMAGE)
 
 deploy: ## Deploy privileged gather DaemonSet (DURATION_MINUTES=$(DURATION_MINUTES))
-	KUBECONFIG=$(KUBECONFIG) DURATION_MINUTES=$(DURATION_MINUTES) ./scripts/run-cluster-gather.sh deploy
+	KUBECONFIG="$(KUBECONFIG)" DURATION_MINUTES="$(DURATION_MINUTES)" ./scripts/run-cluster-gather.sh deploy
 
 gather: ## Wait for gather completion on all nodes
-	KUBECONFIG=$(KUBECONFIG) DURATION_MINUTES=$(DURATION_MINUTES) ./scripts/run-cluster-gather.sh wait
+	KUBECONFIG="$(KUBECONFIG)" DURATION_MINUTES="$(DURATION_MINUTES)" ./scripts/run-cluster-gather.sh wait
 
 export: ## Export artifacts (compact by default; EXPORT_FULL=1 for pcap/events)
-	KUBECONFIG=$(KUBECONFIG) OUT=$(OUT) DURATION_MINUTES=$(DURATION_MINUTES) ./scripts/run-cluster-gather.sh export
+	KUBECONFIG="$(KUBECONFIG)" OUT="$(OUT)" DURATION_MINUTES="$(DURATION_MINUTES)" ./scripts/run-cluster-gather.sh export
 
 undeploy: ## Remove toolkit namespace
-	KUBECONFIG=$(KUBECONFIG) ./scripts/run-cluster-gather.sh undeploy
+	KUBECONFIG="$(KUBECONFIG)" ./scripts/run-cluster-gather.sh undeploy
+
+doctor: ## Resolve kubeconfig + verify cluster connectivity
+	KUBECONFIG="$(KUBECONFIG)" ./scripts/run-cluster-gather.sh doctor
 
 convert-om: ## Convert EXPORT_DIR -> out/openmetrics/<basename>.om
 	@if [ -z "$(EXPORT_DIR)" ]; then echo 'Set EXPORT_DIR=../demo-run/toolkit-export-2m'; exit 2; fi
